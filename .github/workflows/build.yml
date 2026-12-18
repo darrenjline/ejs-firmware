@@ -1,0 +1,41 @@
+name: Build EJS firmware
+
+on:
+  push:
+    paths:
+      - 'sketches/**'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: arduino/setup-arduino-cli@v2
+
+      - name: Install ESP32 core and libraries
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32
+          arduino-cli lib install "Adafruit NeoPixel" "FastLED"
+
+      - name: Compile every sketch for XIAO ESP32-C3
+        run: |
+          mkdir -p out
+          for dir in sketches/*/; do
+            name=$(basename "$dir")
+            [ -f "$dir/$name.ino" ] || { echo "Skipping $dir (no $name.ino)"; continue; }
+            echo "=== Compiling $name ==="
+            arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32C3 \
+              --export-binaries --output-dir "build/$name" "$dir"
+            cp "build/$name/$name.ino.merged.bin" "out/${name}_FLASH_AT_0x0.bin"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: out/*.bin
