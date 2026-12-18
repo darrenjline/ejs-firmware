@@ -1,5 +1,11 @@
 name: Build EJS firmware
 
+# Put sketches in the "sketches" folder, either way:
+#   * a single .ino dropped straight into sketches/  (any file name)
+#   * a folder inside sketches/ holding one .ino plus any .h files
+# Each one is compiled for the XIAO ESP32-C3 and comes out as
+# <name>_FLASH_AT_0x0.bin in the "firmware" artifact.
+
 on:
   push:
     paths:
@@ -24,18 +30,59 @@ jobs:
           arduino-cli lib install "Adafruit NeoPixel" "FastLED"
 
       - name: Compile every sketch for XIAO ESP32-C3
+        shell: bash
         run: |
-          mkdir -p out
-          for dir in sketches/*/; do
-            name=$(basename "$dir")
-            [ -f "$dir/$name.ino" ] || { echo "Skipping $dir (no $name.ino)"; continue; }
-            echo "=== Compiling $name ==="
-            arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32C3 \
-              --export-binaries --output-dir "build/$name" "$dir"
-            cp "build/$name/$name.ino.merged.bin" "out/${name}_FLASH_AT_0x0.bin"
+          set -u
+          mkdir -p out work
+          failed=""
+
+          # Arduino sketch names: letters, digits and underscores only here.
+          clean() {
+            echo "$1" | sed 's/[^A-Za-z0-9_]/_/g; s/__*/_/g; s/^_//; s/_$//' | cut -c1-60
+          }
+
+          compile() {   # $1 = sketch folder, $2 = sketch name
+            echo "=== Compiling $2 ==="
+            if arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32C3 \
+                 --export-binaries --output-dir "build/$2" "$1"; then
+              cp "build/$2/$2.ino.merged.bin" "out/${2}_FLASH_AT_0x0.bin"
+            else
+              failed="$failed $2"
+            fi
+          }
+
+          shopt -s nullglob
+
+          # 1) Loose .ino files dropped straight into sketches/
+          for ino in sketches/*.ino; do
+            name=$(clean "$(basename "$ino" .ino)")
+            mkdir -p "work/$name"
+            cp "$ino" "work/$name/$name.ino"
+            compile "work/$name" "$name"
           done
 
+          # 2) Sketch folders (one .ino plus any .h / .cpp files)
+          for dir in sketches/*/; do
+            inos=("$dir"*.ino)
+            if [ ${#inos[@]} -ne 1 ]; then
+              echo "Skipping $dir (needs exactly one .ino, found ${#inos[@]})"
+              continue
+            fi
+            name=$(clean "$(basename "$dir")")
+            mkdir -p "work/$name"
+            cp -r "$dir". "work/$name/"
+            [ "$(basename "${inos[0]}")" = "$name.ino" ] || \
+              mv "work/$name/$(basename "${inos[0]}")" "work/$name/$name.ino"
+            compile "work/$name" "$name"
+          done
+
+          if [ -n "$failed" ]; then
+            echo "::error::These sketches failed to compile:$failed"
+            exit 1
+          fi
+
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: firmware
           path: out/*.bin
