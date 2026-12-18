@@ -3,8 +3,9 @@ name: Build EJS firmware
 # Put sketches in the "sketches" folder, either way:
 #   * a single .ino dropped straight into sketches/  (any file name)
 #   * a folder inside sketches/ holding one .ino plus any .h files
-# Each one is compiled for the XIAO ESP32-C3 and comes out as
-# <name>_FLASH_AT_0x0.bin in the "firmware" artifact.
+# Each run builds ONLY the sketches changed in that commit.
+# Editing this workflow, or "Run workflow" on the Actions tab, builds them all.
+# Output: <name>_FLASH_AT_0x0.bin in the "firmware" artifact.
 
 on:
   push:
@@ -17,7 +18,9 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
       - uses: arduino/setup-arduino-cli@v2
 
@@ -29,10 +32,14 @@ jobs:
           arduino-cli core install esp32:esp32
           arduino-cli lib install "Adafruit NeoPixel" "FastLED"
 
-      - name: Compile every sketch for XIAO ESP32-C3
+      - name: Compile changed sketches for XIAO ESP32-C3
         shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
         run: |
           set -u
+          shopt -s nullglob
           mkdir -p out work
           failed=""
 
@@ -51,38 +58,71 @@ jobs:
             fi
           }
 
-          shopt -s nullglob
-
-          # 1) Loose .ino files dropped straight into sketches/
-          for ino in sketches/*.ino; do
-            name=$(clean "$(basename "$ino" .ino)")
+          build_loose() {   # $1 = sketches/<file>.ino
+            local name; name=$(clean "$(basename "$1" .ino)")
             mkdir -p "work/$name"
-            cp "$ino" "work/$name/$name.ino"
+            cp "$1" "work/$name/$name.ino"
             compile "work/$name" "$name"
-          done
+          }
 
-          # 2) Sketch folders (one .ino plus any .h / .cpp files)
-          for dir in sketches/*/; do
+          build_dir() {     # $1 = sketches/<folder>
+            local dir="${1%/}/" inos name
             inos=("$dir"*.ino)
             if [ ${#inos[@]} -ne 1 ]; then
               echo "Skipping $dir (needs exactly one .ino, found ${#inos[@]})"
-              continue
+              return
             fi
             name=$(clean "$(basename "$dir")")
             mkdir -p "work/$name"
             cp -r "$dir". "work/$name/"
-            [ "$(basename "${inos[0]}")" = "$name.ino" ] || \
+            if [ "$(basename "${inos[0]}")" != "$name.ino" ]; then
               mv "work/$name/$(basename "${inos[0]}")" "work/$name/$name.ino"
+            fi
             compile "work/$name" "$name"
-          done
+          }
+
+          # Decide what to build.
+          all=false
+          changed=""
+          if [ "$EVENT" != "push" ] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            all=true
+          else
+            changed=$(git diff --name-only "$BEFORE" HEAD)
+            if echo "$changed" | grep -qx '.github/workflows/build.yml'; then all=true; fi
+          fi
+
+          if $all; then
+            echo "Building every sketch"
+            for f in sketches/*.ino; do build_loose "$f"; done
+            for d in sketches/*/;    do build_dir "$d"; done
+          else
+            # Map each changed path to its sketch; skip anything since deleted.
+            targets=$( { echo "$changed" | grep '^sketches/' || true; } | while read -r p; do
+              rest=${p#sketches/}
+              case "$rest" in
+                */*) echo "D:sketches/${rest%%/*}" ;;
+                *.ino) echo "F:$p" ;;
+              esac
+            done | sort -u)
+            if [ -z "$targets" ]; then echo "No sketches changed in this commit"; fi
+            while read -r t; do
+              [ -n "$t" ] || continue
+              p=${t#?:}
+              case "$t" in
+                F:*) if [ -f "$p" ]; then build_loose "$p"; fi ;;
+                D:*) if [ -d "$p" ]; then build_dir "$p"; fi ;;
+              esac
+            done <<< "$targets"
+          fi
 
           if [ -n "$failed" ]; then
             echo "::error::These sketches failed to compile:$failed"
             exit 1
           fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: firmware
           path: out/*.bin
+          if-no-files-found: ignore
